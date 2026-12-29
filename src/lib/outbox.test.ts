@@ -1,14 +1,47 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { removeValue } from '@/lib/clientStorage';
 import {
+  applyRemoteOutboxSnapshot,
   createOutboxItem,
+  expiresAtForOutboxSend,
+  getOutboxStorageKey,
   isOutboxItemDue,
+  isRetryableOutboxTransportError,
+  loadOutbox,
   markOutboxSending,
   markOutboxAttemptFailure,
   normalizeOutboxItems,
   requeueInterruptedOutboxSends,
+  saveOutbox,
   scheduleOutboxRetryNow,
   type OutboxItem,
 } from '@/lib/outbox';
+
+describe('isRetryableOutboxTransportError', () => {
+  it('queues WebKit/Capacitor transport errors that the old matcher dropped', () => {
+    expect(isRetryableOutboxTransportError({ message: 'Load failed' }, true)).toBe(true);
+    expect(isRetryableOutboxTransportError({ message: 'TypeError: Load failed' }, true)).toBe(true);
+    expect(isRetryableOutboxTransportError({ message: 'Network request failed' }, true)).toBe(true);
+    expect(isRetryableOutboxTransportError({ message: 'Failed to fetch' }, true)).toBe(true);
+  });
+
+  it('queues any send while the browser already reports offline', () => {
+    expect(isRetryableOutboxTransportError({ message: 'new row violates row-level security' }, false)).toBe(
+      true,
+    );
+  });
+
+  it('does not treat a permission or validation error as a transport blip', () => {
+    expect(
+      isRetryableOutboxTransportError({ message: 'new row violates row-level security policy' }, true),
+    ).toBe(false);
+    expect(isRetryableOutboxTransportError({ message: 'Type a message first.' }, true)).toBe(false);
+    expect(isRetryableOutboxTransportError({ message: '' }, true)).toBe(false);
+    expect(isRetryableOutboxTransportError(null, true)).toBe(false);
+  });
+});
 
 describe('createOutboxItem', () => {
   it('uses the provided client message id as the stable outbox id', () => {
@@ -235,5 +268,128 @@ describe('requeueInterruptedOutboxSends', () => {
     const [recovered] = requeueInterruptedOutboxSends(normalizeOutboxItems(persisted));
 
     expect(recovered?.status).toBe('queued');
+  });
+});
+
+describe('applyRemoteOutboxSnapshot', () => {
+  const queued = (id: string, createdAt = '2026-10-30T00:00:00.000Z') => ({
+    ...createOutboxItem({
+      type: 'dm' as const,
+      targetId: 'buddy-a',
+      content: id,
+      clientMessageId: id,
+    }),
+    createdAt,
+  });
+
+  it('keeps a local-only row that the other tab has not persisted yet', () => {
+    const persisted = queued('from-other-tab');
+    const unpersisted = queued('still-in-memory', '2026-10-30T00:00:01.000Z');
+
+    const merged = applyRemoteOutboxSnapshot([unpersisted], [persisted]);
+
+    expect(merged.map((item) => item.id)).toEqual(['from-other-tab', 'still-in-memory']);
+  });
+
+  it('does not let a stale persist rewind this tab\'s in-flight send', () => {
+    const localSending = markOutboxSending(queued('in-flight'));
+    const incomingQueued = queued('in-flight');
+
+    const merged = applyRemoteOutboxSnapshot([localSending], [incomingQueued]);
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.status).toBe('sending');
+  });
+
+  it('requeues a remote DM left in sending so this tab can finish it', () => {
+    const remoteSending = markOutboxSending(queued('other-tab-killed'));
+
+    const merged = applyRemoteOutboxSnapshot([], [remoteSending]);
+
+    expect(merged[0]?.status).toBe('queued');
+    expect(merged[0]?.id).toBe('other-tab-killed');
+    expect(isOutboxItemDue(merged[0]!)).toBe(true);
+  });
+
+  it('leaves a remote room sending row alone until dedup support is confirmed', () => {
+    const remoteRoom = {
+      ...markOutboxSending(
+        createOutboxItem({
+          type: 'room',
+          targetId: 'room-1',
+          content: 'hello room',
+          clientMessageId: 'room-sending',
+        }),
+      ),
+    };
+
+    const merged = applyRemoteOutboxSnapshot([], [remoteRoom]);
+
+    expect(merged[0]?.status).toBe('sending');
+    expect(merged[0]?.id).toBe('room-sending');
+  });
+});
+
+describe('saveOutbox', () => {
+  it('drops the oldest rows instead of failing the persist when the envelope is over cap', () => {
+    const userId = 'user-outbox-cap';
+    removeValue(getOutboxStorageKey(userId));
+
+    const items = Array.from({ length: 40 }, (_, index) =>
+      createOutboxItem({
+        type: 'dm',
+        targetId: 'buddy-cap',
+        content: 'x'.repeat(4000),
+        clientMessageId: `cap-${String(index).padStart(2, '0')}`,
+      }),
+    );
+
+    expect(saveOutbox(userId, items)).toBe(true);
+    const loaded = loadOutbox(userId);
+    expect(loaded.length).toBeGreaterThan(0);
+    expect(loaded.length).toBeLessThan(items.length);
+    expect(loaded[0]?.id).not.toBe('cap-00');
+    expect(loaded.at(-1)?.id).toBe('cap-39');
+
+    removeValue(getOutboxStorageKey(userId));
+  });
+});
+
+describe('expiresAtForOutboxSend', () => {
+  const queued: Pick<OutboxItem, 'createdAt' | 'expiresAt'> = {
+    createdAt: '2026-11-07T11:00:00.000Z',
+    expiresAt: '2026-11-07T11:05:00.000Z',
+  };
+
+  it('leaves non-disappearing rows without an expiry', () => {
+    expect(
+      expiresAtForOutboxSend({
+        createdAt: '2026-11-07T11:00:00.000Z',
+        expiresAt: null,
+      }),
+    ).toBeNull();
+  });
+
+  it('rebases a queued disappearing timer onto the send instant', () => {
+    // 5-minute timer, flushed 12 minutes after tap-send — stored expiry is
+    // already in the past, so inserting it would hide the message immediately.
+    const sendAt = Date.parse('2026-11-07T11:12:00.000Z');
+    expect(Date.parse(queued.expiresAt!) < sendAt).toBe(true);
+    expect(expiresAtForOutboxSend(queued, sendAt)).toBe('2026-11-07T11:17:00.000Z');
+  });
+
+  it('keeps the original duration across retries instead of compounding', () => {
+    const first = expiresAtForOutboxSend(queued, Date.parse('2026-11-07T11:12:00.000Z'));
+    const second = expiresAtForOutboxSend(queued, Date.parse('2026-11-07T11:20:00.000Z'));
+    expect(first).toBe('2026-11-07T11:17:00.000Z');
+    expect(second).toBe('2026-11-07T11:25:00.000Z');
+  });
+});
+
+describe('flushOutbox disappearing expiry', () => {
+  it('rebases outbox expiry at send time rather than reusing the tap-send stamp', () => {
+    const page = readFileSync(path.resolve(__dirname, '../app/hi-its-me/page.tsx'), 'utf-8');
+    expect(page).toContain('expiresAt: expiresAtForOutboxSend(item)');
+    expect(page).not.toContain('clientMessageId: item.id,\n              expiresAt: item.expiresAt');
   });
 });
