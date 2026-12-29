@@ -13,6 +13,12 @@ import { countSeenByOthers, formatSeenByLabel } from '@/lib/roomReadReceipts';
 import { useKeyboardViewport } from '@/hooks/useKeyboardViewport';
 import { useSwipeBack } from '@/hooks/useSwipeBack';
 import {
+  CHAT_ROOM_HISTORY_PAGE_SIZE,
+  chronologicalFromNewestPage,
+  historyPageMayHaveOlder,
+  mergeChronologicalWithOlderPage,
+} from '@/lib/chatHistoryPage';
+import {
   formatConversationDividerLabel,
   formatConversationMetaTime,
   getConversationClusterMeta,
@@ -197,6 +203,9 @@ export default function GroupChatWindow({
   const blockedUserIdSet = useMemo(() => new Set(blockedUserIds), [blockedUserIds]);
   const { clearUnreads } = useChatContext();
   const [messages, setMessages] = useState<RoomMessage[]>([]);
+  const [roomHistoryHasOlder, setRoomHistoryHasOlder] = useState(false);
+  const [isLoadingOlderRoomMessages, setIsLoadingOlderRoomMessages] = useState(false);
+  const loadingOlderRoomRef = useRef(false);
   const [participants, setParticipants] = useState<RoomParticipant[]>([]);
   const [screennameMap, setScreennameMap] = useState<Record<string, string>>({
     [currentUserId]: currentUserScreenname,
@@ -331,6 +340,9 @@ export default function GroupChatWindow({
   const [isSending, setIsSending] = useState(false);
   const [typingMap, setTypingMap] = useState<Record<string, string>>({});
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messagesLogRef = useRef<HTMLDivElement | null>(null);
+  const messageAnchorRef = useRef<{ firstId: string | null; count: number }>({ firstId: null, count: 0 });
+  const preserveScrollHeightRef = useRef<number | null>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const composerAreaRef = useRef<HTMLDivElement>(null);
   const searchInputId = useId();
@@ -581,6 +593,24 @@ export default function GroupChatWindow({
   }, [currentUserId, isAddingRosterBuddy]);
 
   useEffect(() => {
+    const log = messagesLogRef.current;
+    const firstId = messages[0]?.id ?? null;
+    const previous = messageAnchorRef.current;
+    const prepended =
+      previous.firstId != null &&
+      firstId != null &&
+      firstId !== previous.firstId &&
+      messages.length > previous.count;
+    messageAnchorRef.current = { firstId, count: messages.length };
+
+    if (prepended && log && preserveScrollHeightRef.current != null) {
+      const previousHeight = preserveScrollHeightRef.current;
+      preserveScrollHeightRef.current = null;
+      log.scrollTop += log.scrollHeight - previousHeight;
+      return;
+    }
+
+    preserveScrollHeightRef.current = null;
     scrollToLatestMessage();
   }, [messages, scrollToLatestMessage]);
 
@@ -631,6 +661,7 @@ export default function GroupChatWindow({
     const loadInitialMessages = async () => {
       setIsLoadingMessages(true);
       setError(null);
+      setRoomHistoryHasOlder(false);
 
       let data: unknown = null;
       let messagesError: { message?: string | null; code?: string | null } | null = null;
@@ -639,8 +670,8 @@ export default function GroupChatWindow({
         .from('room_messages')
         .select(ROOM_MESSAGE_SELECT_FIELDS)
         .eq('room_id', roomId)
-        .order('created_at', { ascending: true })
-        .limit(300);
+        .order('created_at', { ascending: false })
+        .limit(CHAT_ROOM_HISTORY_PAGE_SIZE);
       data = initial.data;
       messagesError = initial.error;
 
@@ -649,8 +680,8 @@ export default function GroupChatWindow({
           .from('room_messages')
           .select(LEGACY_ROOM_MESSAGE_SELECT_FIELDS)
           .eq('room_id', roomId)
-          .order('created_at', { ascending: true })
-          .limit(300);
+          .order('created_at', { ascending: false })
+          .limit(CHAT_ROOM_HISTORY_PAGE_SIZE);
         data = fallback.data;
         messagesError = fallback.error;
       }
@@ -661,13 +692,16 @@ export default function GroupChatWindow({
 
       if (messagesError) {
         setMessages([]);
+        setRoomHistoryHasOlder(false);
         setError(messagesError.message ?? 'Failed to load messages.');
         setIsLoadingMessages(false);
         return;
       }
 
-      const loadedMessages = (data ?? []) as RoomMessage[];
+      const page = (data ?? []) as RoomMessage[];
+      const loadedMessages = chronologicalFromNewestPage(page);
       setMessages(loadedMessages);
+      setRoomHistoryHasOlder(historyPageMayHaveOlder(page.length, CHAT_ROOM_HISTORY_PAGE_SIZE));
       setIsLoadingMessages(false);
       void ensureScreennames(loadedMessages.map((message) => message.user_id));
     };
@@ -678,6 +712,63 @@ export default function GroupChatWindow({
       isCancelled = true;
     };
   }, [ensureScreennames, reloadToken, roomId]);
+
+  const loadOlderRoomMessages = useCallback(async () => {
+    if (!roomHistoryHasOlder || loadingOlderRoomRef.current) {
+      return;
+    }
+
+    const oldest = messages[0];
+    if (!oldest?.created_at) {
+      setRoomHistoryHasOlder(false);
+      return;
+    }
+
+    const requestedRoomId = roomId;
+    loadingOlderRoomRef.current = true;
+    setIsLoadingOlderRoomMessages(true);
+    setError(null);
+
+    let data: unknown = null;
+    let messagesError: { message?: string | null; code?: string | null } | null = null;
+
+    try {
+      const initial = await supabase
+        .from('room_messages')
+        .select(ROOM_MESSAGE_SELECT_FIELDS)
+        .eq('room_id', requestedRoomId)
+        .lt('created_at', oldest.created_at)
+        .order('created_at', { ascending: false })
+        .limit(CHAT_ROOM_HISTORY_PAGE_SIZE);
+      data = initial.data;
+      messagesError = initial.error;
+
+      if (isRoomMessageMetadataSchemaMissingError(messagesError)) {
+        const fallback = await supabase
+          .from('room_messages')
+          .select(LEGACY_ROOM_MESSAGE_SELECT_FIELDS)
+          .eq('room_id', requestedRoomId)
+          .lt('created_at', oldest.created_at)
+          .order('created_at', { ascending: false })
+          .limit(CHAT_ROOM_HISTORY_PAGE_SIZE);
+        data = fallback.data;
+        messagesError = fallback.error;
+      }
+
+      if (messagesError) {
+        setError(messagesError.message ?? 'Failed to load earlier messages.');
+        return;
+      }
+
+      const page = (data ?? []) as RoomMessage[];
+      setMessages((previous) => mergeChronologicalWithOlderPage(previous, page));
+      setRoomHistoryHasOlder(historyPageMayHaveOlder(page.length, CHAT_ROOM_HISTORY_PAGE_SIZE));
+      void ensureScreennames(page.map((message) => message.user_id));
+    } finally {
+      loadingOlderRoomRef.current = false;
+      setIsLoadingOlderRoomMessages(false);
+    }
+  }, [ensureScreennames, messages, roomHistoryHasOlder, roomId]);
 
   useEffect(() => {
     const roomChannel = supabase.channel(`active_chat_room:${roomId}`, {
@@ -1593,6 +1684,7 @@ export default function GroupChatWindow({
 
           {/* Messages area */}
           <div
+            ref={messagesLogRef}
             id={messagesLogId}
             role="log"
             aria-live="polite"
@@ -1632,6 +1724,23 @@ export default function GroupChatWindow({
                   setLongPressRoomMessageId(null);
                 }}
               >
+                {roomHistoryHasOlder ? (
+                  <div className="mb-2 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        const log = messagesLogRef.current;
+                        preserveScrollHeightRef.current = log ? log.scrollHeight : null;
+                        void loadOlderRoomMessages();
+                      }}
+                      disabled={isLoadingOlderRoomMessages}
+                      className="ui-focus-ring rounded-full px-3 py-1 text-[length:var(--ui-text-xs)] font-semibold text-slate-500 disabled:opacity-60"
+                    >
+                      {isLoadingOlderRoomMessages ? 'Loading earlier messages…' : 'Load earlier messages'}
+                    </button>
+                  </div>
+                ) : null}
                 {messages.map((message, index) => {
                   if (blockedUserIdSet.has(message.user_id)) {
                     return null;

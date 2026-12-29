@@ -42,7 +42,18 @@ import {
   setVersionedData,
   subscribeToStorageKey,
 } from '@/lib/clientStorage';
-import { uploadChatMediaFile } from '@/lib/chatMedia';
+import {
+  messageAttachmentInserts,
+  removeUploadedChatMedia,
+  uploadChatMediaFiles,
+  type UploadedChatMedia,
+} from '@/lib/chatMedia';
+import {
+  CHAT_DM_HISTORY_PAGE_SIZE,
+  chronologicalFromNewestPage,
+  historyPageMayHaveOlder,
+  mergeChronologicalWithOlderPage,
+} from '@/lib/chatHistoryPage';
 import { usePullToRefresh } from '@/hooks/usePullToRefresh';
 import { useMutualContext } from '@/hooks/useMutualContext';
 import { useTheme } from '@/hooks/useTheme';
@@ -1004,6 +1015,9 @@ function HiItsMeContent() {
   const [initialUnreadForActiveChat, setInitialUnreadForActiveChat] = useState(0);
   const [activeDmTypingText, setActiveDmTypingText] = useState<string | null>(null);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [dmHistoryHasOlder, setDmHistoryHasOlder] = useState(false);
+  const [isLoadingOlderDm, setIsLoadingOlderDm] = useState(false);
+  const loadingOlderDmRef = useRef(false);
   const [isChatLoading, setIsChatLoading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [isSendingMessage, setIsSendingMessage] = useState(false);
@@ -3739,6 +3753,7 @@ function HiItsMeContent() {
 
       setIsChatLoading(true);
       setChatError(null);
+      setDmHistoryHasOlder(false);
 
       const chatFilter = `and(sender_id.eq.${userId},receiver_id.eq.${buddyId}),and(sender_id.eq.${buddyId},receiver_id.eq.${userId})`;
       let data: unknown = null;
@@ -3749,8 +3764,8 @@ function HiItsMeContent() {
           .from('messages')
           .select(DIRECT_MESSAGE_SELECT_FIELDS)
           .or(chatFilter)
-          .order('created_at', { ascending: true })
-          .limit(200);
+          .order('created_at', { ascending: false })
+          .limit(CHAT_DM_HISTORY_PAGE_SIZE);
         data = response.data;
         error = response.error;
       }
@@ -3760,8 +3775,8 @@ function HiItsMeContent() {
           .from('messages')
           .select(LEGACY_DIRECT_MESSAGE_SELECT_FIELDS)
           .or(chatFilter)
-          .order('created_at', { ascending: true })
-          .limit(200);
+          .order('created_at', { ascending: false })
+          .limit(CHAT_DM_HISTORY_PAGE_SIZE);
         data = legacyResponse.data;
         error = legacyResponse.error;
       }
@@ -3772,13 +3787,16 @@ function HiItsMeContent() {
 
       if (error) {
         setChatMessages([]);
+        setDmHistoryHasOlder(false);
         setChatError(error.message);
         setIsChatLoading(false);
         return;
       }
 
-      const loadedMessages = (data ?? []) as ChatMessage[];
+      const page = (data ?? []) as ChatMessage[];
+      const loadedMessages = chronologicalFromNewestPage(page);
       setChatMessages(loadedMessages);
+      setDmHistoryHasOlder(historyPageMayHaveOlder(page.length, CHAT_DM_HISTORY_PAGE_SIZE));
       const latestMessage = loadedMessages[loadedMessages.length - 1];
       if (latestMessage?.created_at) {
         setBuddyLastMessageAt((previous) => ({
@@ -3802,6 +3820,69 @@ function HiItsMeContent() {
     },
     [userId],
   );
+
+  const loadOlderDirectMessages = useCallback(async () => {
+    if (!userId || !activeChatBuddyId || !dmHistoryHasOlder || loadingOlderDmRef.current) {
+      return;
+    }
+
+    const oldest = chatMessages[0];
+    if (!oldest?.created_at) {
+      setDmHistoryHasOlder(false);
+      return;
+    }
+
+    const buddyId = activeChatBuddyId;
+    loadingOlderDmRef.current = true;
+    setIsLoadingOlderDm(true);
+    setChatError(null);
+
+    const chatFilter = `and(sender_id.eq.${userId},receiver_id.eq.${buddyId}),and(sender_id.eq.${buddyId},receiver_id.eq.${userId})`;
+    let data: unknown = null;
+    let error: { message: string } | null = null;
+
+    try {
+      {
+        const response = await supabase
+          .from('messages')
+          .select(DIRECT_MESSAGE_SELECT_FIELDS)
+          .or(chatFilter)
+          .lt('created_at', oldest.created_at)
+          .order('created_at', { ascending: false })
+          .limit(CHAT_DM_HISTORY_PAGE_SIZE);
+        data = response.data;
+        error = response.error;
+      }
+
+      if (isDirectMessageMetadataSchemaMissingError(error)) {
+        const legacyResponse = await supabase
+          .from('messages')
+          .select(LEGACY_DIRECT_MESSAGE_SELECT_FIELDS)
+          .or(chatFilter)
+          .lt('created_at', oldest.created_at)
+          .order('created_at', { ascending: false })
+          .limit(CHAT_DM_HISTORY_PAGE_SIZE);
+        data = legacyResponse.data;
+        error = legacyResponse.error;
+      }
+
+      if (activeChatBuddyIdRef.current !== buddyId) {
+        return;
+      }
+
+      if (error) {
+        setChatError(error.message);
+        return;
+      }
+
+      const page = (data ?? []) as ChatMessage[];
+      setChatMessages((previous) => mergeChronologicalWithOlderPage(previous, page));
+      setDmHistoryHasOlder(historyPageMayHaveOlder(page.length, CHAT_DM_HISTORY_PAGE_SIZE));
+    } finally {
+      loadingOlderDmRef.current = false;
+      setIsLoadingOlderDm(false);
+    }
+  }, [activeChatBuddyId, chatMessages, dmHistoryHasOlder, userId]);
 
   const clearUnreadDirectMessages = useCallback((buddyId: string) => {
     if (!buddyId) {
@@ -4970,110 +5051,118 @@ function HiItsMeContent() {
       setIsSendingMessage(true);
       setChatError(null);
 
-      const { data, error } = await sendDirectMessageWithClientMessageId({
-        senderId: userId,
-        receiverId: activeChatBuddyId,
-        content: messageContent,
-        clientMessageId,
-        expiresAt,
-        replyToMessageId,
-        previewType,
-      });
-
-      setIsSendingMessage(false);
-
-      if (error) {
-        const isLikelyNetworkIssue =
-          (typeof navigator !== 'undefined' && !navigator.onLine) ||
-          /network|fetch|offline|timeout/i.test(error.message);
-        if (trackedOutboxItem) {
-          if (isLikelyNetworkIssue) {
-            setOutboxItems((previous) =>
-              normalizeOutboxItems(
-                previous.map((item) =>
-                  item.id === trackedOutboxItem.id ? markOutboxAttemptFailure(item, error.message) : item,
-                ),
-              ),
-            );
-            setChatError('Offline: message queued and will retry automatically.');
-            return;
-          }
-
-          removeOutboxItem(trackedOutboxItem.id);
-        }
-
-        // Hard failure (not queued for retry): release the optimistic cooldown
-        // so the user can try the signal again.
-        if (isSignal) {
-          delete signalCooldownRef.current[signalCooldownKey];
-        }
-        setChatError(error.message);
-        throw error;
-      }
-
-      // Typing a message to someone is proof you're at the keyboard, so sending
-      // one takes your away message down — the away round-trip a buddy list has
-      // always had. Signals (buzz / knock) are a nudge, not a conversation, and
-      // leave the away message standing. The auto-reply path never lands here:
-      // sendAutoAwayReply inserts straight into `messages`, so a buddy messaging
-      // you can never clear your own away status.
-      if (!isSignal && userStatusRef.current === AWAY_STATUS) {
-        void updateStatus(AVAILABLE_STATUS, null);
-      }
-
-      const insertedMessage = data as ChatMessage;
-      setBuddyLastMessageAt((previous) => ({
-        ...previous,
-        [activeChatBuddyId]: insertedMessage.created_at,
-      }));
-      setInitialUnreadForActiveChat(0);
-      setChatMessages((previous) =>
-        previous.some((message) => message.id === insertedMessage.id)
-          ? previous
-          : [...previous, insertedMessage],
-      );
-      if (trackedOutboxItem) {
-        removeOutboxItem(trackedOutboxItem.id);
-      }
-
-      if (normalizedAttachments.length > 0) {
-        const attachmentRows: Array<{
-          message_id: number;
-          uploader_id: string;
-          bucket: string;
-          storage_path: string;
-          file_name: string;
-          mime_type: string;
-          size_bytes: number;
-        }> = [];
-
-        for (const file of normalizedAttachments) {
+      let uploadedAttachments: UploadedChatMedia[] = [];
+      try {
+        if (normalizedAttachments.length > 0) {
           try {
-            const uploaded = await uploadChatMediaFile({ userId, file });
-            attachmentRows.push({
-              message_id: insertedMessage.id,
-              uploader_id: userId,
-              bucket: uploaded.bucket,
-              storage_path: uploaded.storagePath,
-              file_name: uploaded.fileName,
-              mime_type: uploaded.mimeType,
-              size_bytes: uploaded.sizeBytes,
+            uploadedAttachments = await uploadChatMediaFiles({
+              userId,
+              files: normalizedAttachments,
             });
           } catch (uploadError) {
             const message =
               uploadError instanceof Error ? uploadError.message : 'Attachment upload failed.';
             setChatError(message);
+            throw uploadError;
           }
         }
 
-        if (attachmentRows.length > 0) {
+        const { data, error } = await sendDirectMessageWithClientMessageId({
+          senderId: userId,
+          receiverId: activeChatBuddyId,
+          content: messageContent,
+          clientMessageId,
+          expiresAt,
+          replyToMessageId,
+          previewType,
+        });
+
+        if (error) {
+          await removeUploadedChatMedia(uploadedAttachments);
+          const isLikelyNetworkIssue =
+            (typeof navigator !== 'undefined' && !navigator.onLine) ||
+            /network|fetch|offline|timeout/i.test(error.message);
+          if (trackedOutboxItem) {
+            if (isLikelyNetworkIssue) {
+              setOutboxItems((previous) =>
+                normalizeOutboxItems(
+                  previous.map((item) =>
+                    item.id === trackedOutboxItem.id ? markOutboxAttemptFailure(item, error.message) : item,
+                  ),
+                ),
+              );
+              setChatError('Offline: message queued and will retry automatically.');
+              return;
+            }
+
+            removeOutboxItem(trackedOutboxItem.id);
+          }
+
+          // Hard failure (not queued for retry): release the optimistic cooldown
+          // so the user can try the signal again.
+          if (isSignal) {
+            delete signalCooldownRef.current[signalCooldownKey];
+          }
+          setChatError(error.message);
+          throw error;
+        }
+
+        const insertedMessage = data as ChatMessage;
+
+        if (uploadedAttachments.length > 0) {
           const { error: attachmentInsertError } = await supabase
             .from('message_attachments')
-            .insert(attachmentRows);
+            .insert(
+              messageAttachmentInserts({
+                messageId: insertedMessage.id,
+                uploaderId: userId,
+                uploads: uploadedAttachments,
+              }),
+            );
           if (attachmentInsertError) {
+            // The messages row is already committed. Soft-delete it and drop
+            // the blobs so a retry does not leave a visible message with no file.
+            // ChatWindow keeps the composer because this throw happens before
+            // the success path adds the row to the open transcript.
+            await supabase
+              .from('messages')
+              .update({
+                deleted_at: new Date().toISOString(),
+                deleted_by: userId,
+              })
+              .eq('id', insertedMessage.id)
+              .eq('sender_id', userId);
+            await removeUploadedChatMedia(uploadedAttachments);
             setChatError(attachmentInsertError.message);
+            throw attachmentInsertError;
           }
         }
+
+        // Typing a message to someone is proof you're at the keyboard, so sending
+        // one takes your away message down — the away round-trip a buddy list has
+        // always had. Signals (buzz / knock) are a nudge, not a conversation, and
+        // leave the away message standing. The auto-reply path never lands here:
+        // sendAutoAwayReply inserts straight into `messages`, so a buddy messaging
+        // you can never clear your own away status.
+        if (!isSignal && userStatusRef.current === AWAY_STATUS) {
+          void updateStatus(AVAILABLE_STATUS, null);
+        }
+
+        setBuddyLastMessageAt((previous) => ({
+          ...previous,
+          [activeChatBuddyId]: insertedMessage.created_at,
+        }));
+        setInitialUnreadForActiveChat(0);
+        setChatMessages((previous) =>
+          previous.some((message) => message.id === insertedMessage.id)
+            ? previous
+            : [...previous, insertedMessage],
+        );
+        if (trackedOutboxItem) {
+          removeOutboxItem(trackedOutboxItem.id);
+        }
+      } finally {
+        setIsSendingMessage(false);
       }
     },
     [activeChatBuddyId, dmPreferencesByBuddyId, queueOutboxMessage, removeOutboxItem, updateStatus, userId],
@@ -7832,6 +7921,11 @@ function HiItsMeContent() {
             onSignOff={handleSignOff}
             onOpenProfile={() => openBuddyProfile(activeChatBuddy.id)}
             isLoading={isChatLoading}
+            hasOlderMessages={dmHistoryHasOlder}
+            isLoadingOlderMessages={isLoadingOlderDm}
+            onLoadOlderMessages={() => {
+              void loadOlderDirectMessages();
+            }}
             isSending={isSendingMessage}
             themeKey={activeChatPreference?.themeKey ?? null}
             wallpaperKey={activeChatPreference?.wallpaperKey ?? null}
