@@ -110,6 +110,9 @@ interface ChatWindowProps {
   onChangeWallpaper?: (wallpaperKey: string | null) => void;
   isSending?: boolean;
   isLoading?: boolean;
+  hasOlderMessages?: boolean;
+  isLoadingOlderMessages?: boolean;
+  onLoadOlderMessages?: () => void;
   themeKey?: string | null;
   wallpaperKey?: string | null;
   showReadReceipts?: boolean;
@@ -308,6 +311,9 @@ export default function ChatWindow({
   onChangeWallpaper,
   isSending = false,
   isLoading = false,
+  hasOlderMessages = false,
+  isLoadingOlderMessages = false,
+  onLoadOlderMessages,
   themeKey = null,
   wallpaperKey = null,
   showReadReceipts = true,
@@ -346,6 +352,9 @@ export default function ChatWindow({
   const [voiceNoteElapsedSeconds, setVoiceNoteElapsedSeconds] = useState(0);
   const [expiryNowMs, setExpiryNowMs] = useState(() => Date.now());
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messagesLogRef = useRef<HTMLDivElement | null>(null);
+  const messageAnchorRef = useRef<{ firstId: number | null; count: number }>({ firstId: null, count: 0 });
+  const preserveScrollHeightRef = useRef<number | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const composerAreaRef = useRef<HTMLDivElement>(null);
@@ -385,6 +394,24 @@ export default function ChatWindow({
   }, [scrollToLatestMessage]);
 
   useEffect(() => {
+    const log = messagesLogRef.current;
+    const firstId = messages[0]?.id ?? null;
+    const previous = messageAnchorRef.current;
+    const prepended =
+      previous.firstId != null &&
+      firstId != null &&
+      firstId !== previous.firstId &&
+      messages.length > previous.count;
+    messageAnchorRef.current = { firstId, count: messages.length };
+
+    if (prepended && log && preserveScrollHeightRef.current != null) {
+      const previousHeight = preserveScrollHeightRef.current;
+      preserveScrollHeightRef.current = null;
+      log.scrollTop += log.scrollHeight - previousHeight;
+      return;
+    }
+
+    preserveScrollHeightRef.current = null;
     scrollToLatestMessage();
   }, [messages, scrollToLatestMessage]);
 
@@ -1606,6 +1633,7 @@ export default function ChatWindow({
 
           {/* Messages area */}
           <div
+            ref={messagesLogRef}
             id={messagesLogId}
             role="log"
             aria-live="polite"
@@ -1646,6 +1674,23 @@ export default function ChatWindow({
                   setShowConversationMenu(false);
                 }}
               >
+                {hasOlderMessages ? (
+                  <div className="mb-2 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        const log = messagesLogRef.current;
+                        preserveScrollHeightRef.current = log ? log.scrollHeight : null;
+                        onLoadOlderMessages?.();
+                      }}
+                      disabled={isLoadingOlderMessages}
+                      className="ui-focus-ring rounded-full px-3 py-1 text-[length:var(--ui-text-xs)] font-semibold text-slate-500 disabled:opacity-60"
+                    >
+                      {isLoadingOlderMessages ? 'Loading earlier messages…' : 'Load earlier messages'}
+                    </button>
+                  </div>
+                ) : null}
                 {visibleMessages.map((message, index) => {
                   const isMine = message.sender_id === currentUserId;
                   const isDeleted = Boolean(message.deleted_at);
