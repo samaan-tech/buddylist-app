@@ -74,10 +74,13 @@ import {
   getBiometricErrorCode,
 } from '@/lib/biometrics';
 import {
+  applyRemoteOutboxSnapshot,
   createClientMessageId,
   createOutboxItem,
+  expiresAtForOutboxSend,
   getOutboxStorageKey,
   isOutboxItemDue,
+  isRetryableOutboxTransportError,
   loadOutbox,
   markOutboxSending,
   markOutboxAttemptFailure,
@@ -2198,11 +2201,30 @@ function HiItsMeContent() {
       .map((item) => item.id));
     let cancelled = false;
     let recovered = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let retryDelayMs = 1000;
+    const clearRetry = () => {
+      if (retryTimer === undefined) return;
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    };
     const recoverInterruptedRoomSends = () => {
       if (cancelled || recovered || interruptedRoomIds.size === 0) return;
+      clearRetry();
       void supportsRoomMessageDeduplication().then((supported) => {
-        if (cancelled || recovered || !supported) return;
+        if (cancelled || recovered) return;
+        if (!supported) {
+          // Already-online launches never see another `online` event. Keep
+          // probing so a cold-start auth blip cannot pin the row on Sending.
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined;
+            retryDelayMs = Math.min(retryDelayMs * 2, 30_000);
+            recoverInterruptedRoomSends();
+          }, retryDelayMs);
+          return;
+        }
         recovered = true;
+        clearRetry();
         window.removeEventListener('online', recoverInterruptedRoomSends);
         // Only recover rows from this load, never a new in-session send.
         setOutboxItems((previous) => previous.map((item) =>
@@ -2215,6 +2237,7 @@ function HiItsMeContent() {
     }
     return () => {
       cancelled = true;
+      clearRetry();
       window.removeEventListener('online', recoverInterruptedRoomSends);
     };
   }, [userId]);
@@ -2232,7 +2255,7 @@ function HiItsMeContent() {
     }
 
     const unsubscribe = subscribeToStorageKey(getOutboxStorageKey(userId), () => {
-      setOutboxItems(loadOutbox(userId));
+      setOutboxItems((previous) => applyRemoteOutboxSnapshot(previous, loadOutbox(userId)));
     });
     return () => {
       unsubscribe();
@@ -2294,7 +2317,7 @@ function HiItsMeContent() {
               receiverId: item.targetId,
               content: item.content,
               clientMessageId: item.id,
-              expiresAt: item.expiresAt,
+              expiresAt: expiresAtForOutboxSend(item),
               replyToMessageId: item.replyToMessageId,
               forwardSourceMessageId: item.forwardSourceMessageId,
               forwardSourceSenderId: item.forwardSourceSenderId,
@@ -2591,11 +2614,8 @@ function HiItsMeContent() {
       setIsForwardingToId(null);
 
       if (error) {
-        const isLikelyNetworkIssue =
-          (typeof navigator !== 'undefined' && !navigator.onLine) ||
-          /network|fetch|offline|timeout/i.test(error.message);
         if (trackedOutboxItem) {
-          if (isLikelyNetworkIssue) {
+          if (isRetryableOutboxTransportError(error)) {
             setOutboxItems((previous) =>
               normalizeOutboxItems(
                 previous.map((item) =>
@@ -5079,11 +5099,8 @@ function HiItsMeContent() {
 
         if (error) {
           await removeUploadedChatMedia(uploadedAttachments);
-          const isLikelyNetworkIssue =
-            (typeof navigator !== 'undefined' && !navigator.onLine) ||
-            /network|fetch|offline|timeout/i.test(error.message);
           if (trackedOutboxItem) {
-            if (isLikelyNetworkIssue) {
+            if (isRetryableOutboxTransportError(error)) {
               setOutboxItems((previous) =>
                 normalizeOutboxItems(
                   previous.map((item) =>
@@ -5198,10 +5215,7 @@ function HiItsMeContent() {
     });
 
     if (error) {
-      const isLikelyNetworkIssue =
-        (typeof navigator !== 'undefined' && !navigator.onLine) ||
-        /network|fetch|offline|timeout/i.test(error.message);
-      if (trackedOutboxItem && isLikelyNetworkIssue) {
+      if (trackedOutboxItem && isRetryableOutboxTransportError(error)) {
         setOutboxItems((previous) =>
           normalizeOutboxItems(
             previous.map((item) =>

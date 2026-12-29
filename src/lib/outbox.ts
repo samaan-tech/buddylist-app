@@ -58,6 +58,27 @@ export function createClientMessageId() {
     : `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
 }
 
+/**
+ * Errors that mean the send never reached Postgres, so the outbox should keep
+ * the row. WebKit/Capacitor reports those as "Load failed" or
+ * "TypeError: Load failed"; Chromium as "Failed to fetch". The old
+ * /network|fetch|offline|timeout/ matcher dropped the WebKit form, then the
+ * sender deleted the outbox row as a hard failure.
+ */
+const RETRYABLE_OUTBOX_TRANSPORT_ERROR =
+  /network|fetch|offline|timeout|load failed|networkerror/i;
+
+export function isRetryableOutboxTransportError(
+  error: { message?: string | null } | null | undefined,
+  isOnline: boolean = typeof navigator === 'undefined' ? true : navigator.onLine,
+): boolean {
+  if (!isOnline) {
+    return true;
+  }
+  const message = typeof error?.message === 'string' ? error.message : '';
+  return RETRYABLE_OUTBOX_TRANSPORT_ERROR.test(message);
+}
+
 function computeNextAttemptIso(attempts: number) {
   const stepIndex = Math.max(0, Math.min(OUTBOX_BACKOFF_STEPS_MS.length - 1, attempts));
   const nextAttemptMs = Date.now() + OUTBOX_BACKOFF_STEPS_MS[stepIndex];
@@ -180,16 +201,29 @@ export function loadOutbox(userId: string): OutboxItem[] {
 }
 
 export function saveOutbox(userId: string, items: OutboxItem[]) {
-  const normalized = normalizeOutboxItems(items);
-  return setVersionedData<OutboxEnvelopeData>(getOutboxStorageKey(userId), OUTBOX_VERSION, { items: normalized }, {
-    maxBytes: 96 * 1024,
-    compact: (envelope) => ({
-      ...envelope,
-      data: {
-        items: normalizeOutboxItems(envelope.data.items),
+  let normalized = normalizeOutboxItems(items);
+  while (true) {
+    const saved = setVersionedData<OutboxEnvelopeData>(
+      getOutboxStorageKey(userId),
+      OUTBOX_VERSION,
+      { items: normalized },
+      {
+        maxBytes: 96 * 1024,
+        compact: (envelope) => ({
+          ...envelope,
+          data: {
+            items: normalizeOutboxItems(envelope.data.items),
+          },
+        }),
       },
-    }),
-  });
+    );
+    if (saved || normalized.length === 0) {
+      return saved;
+    }
+    // Persist must not no-op: a false return leaves the last good snapshot in
+    // place, so a reload drops everything queued after that write.
+    normalized = normalized.slice(1);
+  }
 }
 
 export function createOutboxItem(input: NewOutboxItem): OutboxItem {
@@ -267,6 +301,34 @@ export function isOutboxItemDue(item: OutboxItem, nowMs = Date.now()) {
 }
 
 /**
+ * Absolute `expiresAt` is stamped when the user taps send. Flush can land
+ * minutes later (offline, app kill). Rebase the original timer onto the send
+ * instant so the inserted row is not already past `expires_at` and hidden by
+ * `filterExpiredMessages`.
+ */
+export function expiresAtForOutboxSend(
+  item: Pick<OutboxItem, 'createdAt' | 'expiresAt'>,
+  nowMs = Date.now(),
+): string | null {
+  if (!item.expiresAt) {
+    return null;
+  }
+
+  const createdMs = Date.parse(item.createdAt);
+  const expiresMs = Date.parse(item.expiresAt);
+  if (Number.isNaN(createdMs) || Number.isNaN(expiresMs)) {
+    return item.expiresAt;
+  }
+
+  const durationMs = expiresMs - createdMs;
+  if (durationMs <= 0) {
+    return item.expiresAt;
+  }
+
+  return new Date(nowMs + durationMs).toISOString();
+}
+
+/**
  * A row persisted as `sending` belongs to a request that was in flight when the
  * app was killed. Nothing will finish it: flush skips `sending` (an in-session
  * row is owned by the request still awaiting), and the UI hides Retry while a
@@ -280,4 +342,38 @@ export function requeueInterruptedOutboxSends(items: OutboxItem[], roomDedupSupp
       ? scheduleOutboxRetryNow(item)
       : item
   ));
+}
+
+/**
+ * Another tab's persist fires `storage` and must not replace this tab's live
+ * queue. Keep local-only rows (not written yet) and in-flight `sending` rows
+ * this tab still owns. Requeue a remote DM left in `sending` — that tab's
+ * request is gone. Leave remote room `sending` alone until dedup is confirmed.
+ */
+export function applyRemoteOutboxSnapshot(local: OutboxItem[], incoming: OutboxItem[]): OutboxItem[] {
+  const localById = new Map(local.map((item) => [item.id, item]));
+  const incomingIds = new Set<string>();
+  const merged: OutboxItem[] = [];
+
+  for (const item of incoming) {
+    incomingIds.add(item.id);
+    const existing = localById.get(item.id);
+    if (existing?.status === 'sending') {
+      merged.push(existing);
+      continue;
+    }
+    if (item.status === 'sending' && item.type !== 'room') {
+      merged.push(scheduleOutboxRetryNow(item));
+      continue;
+    }
+    merged.push(item);
+  }
+
+  for (const item of local) {
+    if (!incomingIds.has(item.id)) {
+      merged.push(item);
+    }
+  }
+
+  return normalizeOutboxItems(merged);
 }
